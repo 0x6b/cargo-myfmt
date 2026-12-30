@@ -2,7 +2,7 @@
 
 A `cargo` subcommand that runs `cargo +nightly fmt` with a personal `rustfmt.toml` config, without keeping that config in the project tree.
 
-It writes the embedded config to a temporary file, invokes `cargo +nightly fmt -- --config-path <tempfile>`, then removes it. If the workspace root has a `.gitattributes`, Rust files marked with `linguist-generated` or `linguist-generated=true` are skipped.
+It writes the embedded config to a temporary file, invokes `cargo +nightly fmt -- --config-path <tempfile>`, then removes it. In a Git repository, it adds Rust files marked `linguist-generated` or `linguist-vendored` to rustfmt's existing `ignore` list. Either attribute alone or with `=true` excludes a file. Nested `.gitattributes` files can override each attribute independently.
 
 ## Install
 

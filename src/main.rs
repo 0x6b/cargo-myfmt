@@ -7,7 +7,7 @@ use std::{
     process::{Command, ExitCode},
 };
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use gix::{attrs::StateRef, worktree::stack::state::attributes::Source};
 use tempfile::{Builder, NamedTempFile};
 use toml::{Table, Value, to_string_pretty};
 
@@ -51,8 +51,8 @@ fn rustfmt_config() -> Result<NamedTempFile> {
     let local_config = root.as_deref().map(load_local_rustfmt_config).transpose()?.flatten();
     let ignored = root
         .as_deref()
-        .and_then(|root| load_gitattributes(root).map(|gitattributes| (root, gitattributes)))
-        .map(|(root, gitattributes)| generated_rust_files(root, &gitattributes))
+        .map(ignored_rust_files)
+        .transpose()?
         .unwrap_or_default();
     let config = merged_rustfmt_config(
         local_config.as_ref().map(|config| config.content.as_str()),
@@ -175,88 +175,34 @@ fn find_git_root(mut path: PathBuf) -> Option<PathBuf> {
     }
 }
 
-struct GitAttrRule {
-    glob: Glob,
-    generated: bool,
-}
-
-struct GitAttrMatcher {
-    globset: GlobSet,
-    generated: Vec<bool>,
-}
-
-impl GitAttrMatcher {
-    fn is_generated(&self, path: &str) -> bool {
-        self.globset
-            .matches(path)
-            .last()
-            .is_some_and(|&idx| self.generated[idx])
-    }
-}
-
-fn load_gitattributes(root: &Path) -> Option<GitAttrMatcher> {
-    let content = read_to_string(root.join(".gitattributes")).ok()?;
-    let mut rules = Vec::new();
-
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        let mut parts = line.split_whitespace();
-        let Some(pattern) = parts.next() else {
-            continue;
-        };
-
-        let generated = parts.find_map(|attr| match attr {
-            "linguist-generated" | "linguist-generated=true" => Some(true),
-            "-linguist-generated" | "linguist-generated=false" | "!linguist-generated" => {
-                Some(false)
-            }
-            _ => None,
-        });
-
-        let Some(generated) = generated else {
-            continue;
-        };
-
-        if let Ok(glob) = Glob::new(pattern) {
-            rules.push(GitAttrRule { glob, generated });
-        }
-    }
-
-    if rules.is_empty() {
-        return None;
-    }
-
-    let mut builder = GlobSetBuilder::new();
-    let mut generated = Vec::with_capacity(rules.len());
-
-    for rule in rules {
-        builder.add(rule.glob);
-        generated.push(rule.generated);
-    }
-
-    builder
-        .build()
-        .ok()
-        .map(|globset| GitAttrMatcher { globset, generated })
-}
-
-fn generated_rust_files(root: &Path, gitattributes: &GitAttrMatcher) -> Vec<PathBuf> {
+fn ignored_rust_files(root: &Path) -> Result<Vec<PathBuf>> {
+    let repo = gix::open(root).map_err(Error::other)?;
+    let index = repo.index_or_load_from_head_or_empty().map_err(Error::other)?;
+    let mut attributes = repo
+        .attributes_only(&index, Source::WorktreeThenIdMapping)
+        .map_err(Error::other)?;
+    let mut outcome =
+        attributes.selected_attribute_matches(["linguist-generated", "linguist-vendored"]);
     let mut files = Vec::new();
-    collect_generated_rust_files(root, root, gitattributes, &mut files);
+    collect_rust_files(root, root, &mut files);
     files.sort();
-    files
+    let mut ignored = Vec::new();
+    for path in files {
+        attributes
+            .at_entry(path.as_path(), None)?
+            .matching_attributes(&mut outcome);
+        if outcome.iter_selected().any(|matched| match matched.assignment.state {
+            StateRef::Set => true,
+            StateRef::Value(value) => value.as_bstr() == b"true".as_slice(),
+            StateRef::Unset | StateRef::Unspecified => false,
+        }) {
+            ignored.push(path);
+        }
+    }
+    Ok(ignored)
 }
 
-fn collect_generated_rust_files(
-    root: &Path,
-    dir: &Path,
-    gitattributes: &GitAttrMatcher,
-    files: &mut Vec<PathBuf>,
-) {
+fn collect_rust_files(root: &Path, dir: &Path, files: &mut Vec<PathBuf>) {
     let Ok(entries) = read_dir(dir) else {
         return;
     };
@@ -273,7 +219,7 @@ fn collect_generated_rust_files(
                 continue;
             }
 
-            collect_generated_rust_files(root, &path, gitattributes, files);
+            collect_rust_files(root, &path, files);
             continue;
         }
 
@@ -286,9 +232,7 @@ fn collect_generated_rust_files(
         };
         let relative = relative.to_string_lossy().replace('\\', "/");
 
-        if gitattributes.is_generated(&relative) {
-            files.push(relative.into());
-        }
+        files.push(relative.into());
     }
 }
 
@@ -312,31 +256,35 @@ mod tests {
     }
 
     #[test]
-    fn later_gitattributes_rule_overrides_earlier_rule() {
-        let mut builder = GlobSetBuilder::new();
-        builder.add(Glob::new("src/*.rs").unwrap());
-        builder.add(Glob::new("src/manual.rs").unwrap());
+    fn nested_rules_override_each_attribute_independently() {
+        use std::fs::{create_dir, write};
 
-        let matcher = GitAttrMatcher {
-            globset: builder.build().unwrap(),
-            generated: vec![true, false],
-        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        gix::init(root).unwrap();
+        let src = root.join("src");
+        create_dir(&src).unwrap();
+        for name in ["generated.rs", "vendor.rs", "manual.rs", "reset.rs", "extra.rs"] {
+            write(src.join(name), "").unwrap();
+        }
+        write(src.join(".gitattributes"), "extra.rs linguist-vendored=true\n").unwrap();
+        assert_eq!(ignored_rust_files(root).unwrap(), [PathBuf::from("src/extra.rs")]);
 
-        assert!(matcher.is_generated("src/generated.rs"));
-        assert!(!matcher.is_generated("src/manual.rs"));
-    }
-
-    #[test]
-    fn basename_gitattributes_pattern_matches_nested_file() {
-        let mut builder = GlobSetBuilder::new();
-        builder.add(Glob::new("*.rs").unwrap());
-
-        let matcher = GitAttrMatcher {
-            globset: builder.build().unwrap(),
-            generated: vec![true],
-        };
-
-        assert!(matcher.is_generated("src/generated.rs"));
+        write(root.join(".gitattributes"), "*.rs linguist-generated=true linguist-vendored\n")
+            .unwrap();
+        write(
+            src.join(".gitattributes"),
+            "generated.rs -linguist-vendored\n\
+            vendor.rs linguist-generated=false\n\
+            manual.rs -linguist-generated linguist-vendored=false\n\
+            reset.rs !linguist-generated !linguist-vendored\n\
+            extra.rs linguist-generated -linguist-vendored\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ignored_rust_files(root).unwrap(),
+            ["src/extra.rs", "src/generated.rs", "src/vendor.rs"].map(PathBuf::from)
+        );
     }
 
     #[test]

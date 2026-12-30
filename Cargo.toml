@@ -4,7 +4,7 @@ version = "0.2.1"
 edition = "2024"
 
 [dependencies]
-globset = { version = "0.4", default-features = false }
+gix = { version = "0.84", default-features = false, features = ["attributes", "sha1", "sha256"] }
 tempfile = "3.27"
 toml = "1.1"
 
